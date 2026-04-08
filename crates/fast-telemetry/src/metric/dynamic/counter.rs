@@ -16,6 +16,8 @@ use std::sync::{Arc, Weak};
 const DEFAULT_MAX_SERIES: usize = 2000;
 const OVERFLOW_LABEL_KEY: &str = "__ft_overflow";
 const OVERFLOW_LABEL_VALUE: &str = "true";
+/// Number of recent label sets each thread keeps in its local lookup cache.
+const SERIES_CACHE_SIZE: usize = 16;
 
 struct CounterSeries {
     cells: Vec<CachePadded<AtomicIsize>>,
@@ -127,14 +129,65 @@ impl DynamicCounterSeries {
     }
 }
 
+/// A cached series lookup keyed by the caller's original label order.
 struct SeriesCacheEntry {
     counter_id: usize,
     ordered_labels: Vec<(String, String)>,
     series: Weak<CounterSeries>,
 }
 
+/// Fixed-size per-thread cache for recently resolved dynamic counter series.
+struct SeriesCache {
+    entries: [Option<SeriesCacheEntry>; SERIES_CACHE_SIZE],
+    next_slot: usize,
+}
+
+impl SeriesCacheEntry {
+    /// Returns true when this cache entry matches the counter and label slice.
+    #[inline]
+    fn matches(&self, counter_id: usize, labels: &[(&str, &str)]) -> bool {
+        if self.counter_id != counter_id || self.ordered_labels.len() != labels.len() {
+            return false;
+        }
+
+        for (idx, (k, v)) in labels.iter().enumerate() {
+            let (ek, ev) = &self.ordered_labels[idx];
+            if ek != k || ev != v {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+impl SeriesCache {
+    /// Create an empty round-robin cache.
+    fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+            next_slot: 0,
+        }
+    }
+
+    /// Find a cached series for the given counter and label slice.
+    fn find(&self, counter_id: usize, labels: &[(&str, &str)]) -> Option<&SeriesCacheEntry> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.matches(counter_id, labels))
+    }
+
+    /// Insert a cache entry, evicting the oldest slot in round-robin order.
+    #[inline]
+    fn insert(&mut self, entry: SeriesCacheEntry) {
+        self.entries[self.next_slot] = Some(entry);
+        self.next_slot = (self.next_slot + 1) % SERIES_CACHE_SIZE;
+    }
+}
+
 thread_local! {
-    static SERIES_CACHE: RefCell<Option<SeriesCacheEntry>> = const { RefCell::new(None) };
+    static SERIES_CACHE: RefCell<SeriesCache> = RefCell::new(SeriesCache::new());
 }
 
 /// Counter keyed by runtime label sets.
@@ -192,8 +245,10 @@ impl DynamicCounter {
                 shard_mask: self.shard_mask,
             };
         }
-        let series = self.lookup_or_create(labels);
-        self.update_cache(labels, Arc::clone(&series));
+        let (series, existed) = self.lookup_or_create(labels);
+        if existed {
+            self.update_cache(labels, Arc::clone(&series));
+        }
         DynamicCounterSeries {
             series,
             shard_mask: self.shard_mask,
@@ -215,8 +270,10 @@ impl DynamicCounter {
             return;
         }
 
-        let series = self.lookup_or_create(labels);
-        self.update_cache(labels, Arc::clone(&series));
+        let (series, existed) = self.lookup_or_create(labels);
+        if existed {
+            self.update_cache(labels, Arc::clone(&series));
+        }
         let shard_idx = thread_id() & self.shard_mask;
         series.add_at(shard_idx, value);
     }
@@ -317,7 +374,12 @@ impl DynamicCounter {
         removed
     }
 
-    fn lookup_or_create(&self, labels: &[(&str, &str)]) -> Arc<CounterSeries> {
+    /// Resolve the series for `labels`.
+    ///
+    /// Returns the series and a flag indicating whether it already existed in
+    /// the index. Callers use that flag to avoid populating the TLS cache for
+    /// brand-new series that cannot be reused yet.
+    fn lookup_or_create(&self, labels: &[(&str, &str)]) -> (Arc<CounterSeries>, bool) {
         let requested_key = DynamicLabelSet::from_pairs(labels);
         let requested_shard = self.index_shard_for(&requested_key);
         #[cfg(feature = "eviction")]
@@ -330,35 +392,37 @@ impl DynamicCounter {
         {
             #[cfg(feature = "eviction")]
             series.touch(cycle);
-            return Arc::clone(series);
+            return (Arc::clone(series), true);
         }
 
         // Check cardinality cap BEFORE taking any write lock (lock-free).
         // series_count is approximate — concurrent inserts may briefly exceed the
         // cap by the number of in-flight writers, but it cannot deadlock and the
         // overshoot is bounded by thread count, not by workload cardinality.
-        let key = if self.max_series > 0
+        let (key, shard) = if self.max_series > 0
             && self.series_count.load(Ordering::Relaxed) >= self.max_series
         {
             self.overflow_count.fetch_add(1, Ordering::Relaxed);
-            DynamicLabelSet::from_pairs(&[(OVERFLOW_LABEL_KEY, OVERFLOW_LABEL_VALUE)])
+            let overflow_key =
+                DynamicLabelSet::from_pairs(&[(OVERFLOW_LABEL_KEY, OVERFLOW_LABEL_VALUE)]);
+            let overflow_shard = self.index_shard_for(&overflow_key);
+            (overflow_key, overflow_shard)
         } else {
-            requested_key
+            (requested_key, requested_shard)
         };
-        let shard = self.index_shard_for(&key);
 
         // Check read lock on the (possibly redirected) shard.
         if let Some(series) = self.index_shards[shard].read().get(&key) {
             #[cfg(feature = "eviction")]
             series.touch(cycle);
-            return Arc::clone(series);
+            return (Arc::clone(series), true);
         }
 
         let mut guard = self.index_shards[shard].write();
         if let Some(series) = guard.get(&key) {
             #[cfg(feature = "eviction")]
             series.touch(cycle);
-            return Arc::clone(series);
+            return (Arc::clone(series), true);
         }
         #[cfg(feature = "eviction")]
         let series = Arc::new(CounterSeries::new(self.shard_count, cycle));
@@ -366,7 +430,7 @@ impl DynamicCounter {
         let series = Arc::new(CounterSeries::new(self.shard_count));
         guard.insert(key, Arc::clone(&series));
         self.series_count.fetch_add(1, Ordering::Relaxed);
-        series
+        (series, false)
     }
 
     fn index_shard_for(&self, key: &DynamicLabelSet) -> usize {
@@ -378,19 +442,7 @@ impl DynamicCounter {
     fn cached_series(&self, labels: &[(&str, &str)]) -> Option<Arc<CounterSeries>> {
         SERIES_CACHE.with(|cache| {
             let cache_ref = cache.borrow();
-            let entry = cache_ref.as_ref()?;
-            if entry.counter_id != self.id {
-                return None;
-            }
-            if entry.ordered_labels.len() != labels.len() {
-                return None;
-            }
-            for (idx, (k, v)) in labels.iter().enumerate() {
-                let (ek, ev) = &entry.ordered_labels[idx];
-                if ek != k || ev != v {
-                    return None;
-                }
-            }
+            let entry = cache_ref.find(self.id, labels)?;
             let series = entry.series.upgrade()?;
             if series.is_evicted() {
                 return None;
@@ -407,7 +459,7 @@ impl DynamicCounter {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect();
-            *cache.borrow_mut() = Some(SeriesCacheEntry {
+            cache.borrow_mut().insert(SeriesCacheEntry {
                 counter_id: self.id,
                 ordered_labels,
                 series: Arc::downgrade(&series),

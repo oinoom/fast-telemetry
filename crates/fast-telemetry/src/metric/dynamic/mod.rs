@@ -22,7 +22,6 @@ pub use gauge::{DynamicGauge, DynamicGaugeSeries};
 pub use gauge_i64::{DynamicGaugeI64, DynamicGaugeI64Series};
 pub use histogram::{DynamicHistogram, DynamicHistogramSeries, DynamicHistogramSeriesView};
 
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "eviction")]
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -59,14 +58,37 @@ pub struct DynamicLabelSet {
 
 impl DynamicLabelSet {
     /// Build a canonical label set from borrowed key/value pairs.
+    ///
+    /// The output is sorted by key and duplicate keys keep the last value from
+    /// the original input slice.
     pub fn from_pairs(labels: &[(&str, &str)]) -> Self {
-        let mut map = BTreeMap::new();
+        let mut ordered_labels = Vec::with_capacity(labels.len());
         for (k, v) in labels {
-            map.insert((*k).to_string(), (*v).to_string());
+            ordered_labels.push(((*k).to_string(), (*v).to_string()));
         }
-        Self {
-            labels: map.into_iter().collect(),
+
+        if ordered_labels.len() < 2 {
+            return Self {
+                labels: ordered_labels,
+            };
         }
+
+        // Stable sort preserves the original order of duplicate keys, so
+        // replacing the previous value during compaction keeps "last value wins".
+        ordered_labels.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+        let mut deduped = Vec::with_capacity(ordered_labels.len());
+        for (key, value) in ordered_labels {
+            if let Some((last_key, last_value)) = deduped.last_mut()
+                && *last_key == key
+            {
+                *last_value = value;
+                continue;
+            }
+            deduped.push((key, value));
+        }
+
+        Self { labels: deduped }
     }
 
     /// Build from already-canonicalized owned pairs.
@@ -90,3 +112,28 @@ pub(crate) static COUNTER_IDS: AtomicUsize = AtomicUsize::new(1);
 pub(crate) static GAUGE_IDS: AtomicUsize = AtomicUsize::new(1);
 pub(crate) static HISTOGRAM_IDS: AtomicUsize = AtomicUsize::new(1);
 pub(crate) static DISTRIBUTION_IDS: AtomicUsize = AtomicUsize::new(1);
+
+#[cfg(test)]
+mod tests {
+    use super::DynamicLabelSet;
+
+    #[test]
+    fn from_pairs_sorts_and_keeps_last_duplicate_value() {
+        let labels = DynamicLabelSet::from_pairs(&[
+            ("z", "0"),
+            ("b", "first"),
+            ("a", "one"),
+            ("b", "second"),
+            ("a", "two"),
+        ]);
+
+        assert_eq!(
+            labels.labels,
+            vec![
+                ("a".to_string(), "two".to_string()),
+                ("b".to_string(), "second".to_string()),
+                ("z".to_string(), "0".to_string()),
+            ]
+        );
+    }
+}
